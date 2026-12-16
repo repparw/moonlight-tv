@@ -1,6 +1,11 @@
 name: Build (Steam Link)
 
 on:
+  workflow_call:
+    inputs:
+      candidate:
+        type: string
+        required: true
   push:
     # Don't run for tags
     tags-ignore:
@@ -12,7 +17,7 @@ on:
       - '**'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: build-steamlink-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -32,11 +37,13 @@ jobs:
         shell: bash
         run: echo SHORT_SHA="${HEAD_SHA:0:8}" >> $GITHUB_ENV
         env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          HEAD_SHA: ${{ inputs.candidate || github.event.pull_request.head.sha || github.sha }}
 
       - name: Checkout Source
         uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.candidate }}
+          persist-credentials: false
           submodules: recursive
           fetch-depth: 0
 
