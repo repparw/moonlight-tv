@@ -55,6 +55,8 @@ typedef struct app_t {
 #endif
     app_wakelock_t *wakelock;
     session_t *session;
+    uint32_t next_ui_tick;
+    bool ui_needs_update;
 } app_t;
 
 int app_init(app_t *app, app_settings_loader *settings_loader, int argc, char *argv[]);

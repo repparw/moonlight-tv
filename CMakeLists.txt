@@ -152,7 +152,7 @@ else ()
 endif()
 pkg_check_modules(SDL2_IMAGE REQUIRED SDL2_image)
 
-find_package(MbedTLS)
+find_package(MbedTLS 3.0)
 if (NOT MBEDTLS_FOUND)
     list(APPEND CMAKE_MESSAGE_INDENT "  ")
     message(STATUS "Including mbedtls from source...")
