@@ -1,1 +1,1 @@
-target_sources(moonlight-lib PRIVATE session_video.c)
+target_sources(moonlight-lib PRIVATE session_video.c video_submit_queue.c)

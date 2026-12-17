@@ -1,7 +1,9 @@
 #include "session_video.h"
+#include "video_submit_queue.h"
 
 #include <stddef.h>
 
+#include "config.h"
 #include "stream/session.h"
 
 #include "sps_parser.h"
@@ -28,6 +30,8 @@ static session_t *session = NULL;
 static SS4S_Player *player = NULL;
 static unsigned char *buffer = NULL;
 static size_t buffer_size = 0;
+static video_submit_queue_t *submit_queue = NULL;
+static SDL_SpinLock submit_queue_lock = 0;
 static int lastFrameNumber;
 // Set when SS4S_PlayerVideoFeed returns NOT_READY (decoder is in an
 // exclusive op like HDR toggle or resolution change). Consumed on the
@@ -77,6 +81,33 @@ static void vdec_stat_submit(const struct VIDEO_STATS *src, unsigned long now);
 static void stream_info_parse_size(PDECODE_UNIT decodeUnit, struct VIDEO_INFO *info);
 
 static void vdec_buffer_free();
+
+static void vdec_submit_queue_teardown(void);
+
+static SS4S_VideoFeedResult vdec_queue_feed(void *userdata, const unsigned char *data, size_t length,
+                                            SS4S_VideoFeedFlags flags) {
+    (void) userdata;
+    return SS4S_PlayerVideoFeed(player, data, length, flags);
+}
+
+static void vdec_queue_error(void *userdata, SS4S_VideoFeedResult result) {
+    session_t *active_session = userdata;
+    commons_log_error("Session", "Video feed error %d", result);
+    session_interrupt(active_session, false, STREAMING_INTERRUPT_DECODER);
+}
+
+bool vdec_submit_queue_is_enabled(void) {
+    return video_submit_queue_resolve_enabled(SDL_getenv("MOONLIGHT_VIDEO_SUBMIT_QUEUE"),
+                                              FEATURE_VIDEO_SUBMIT_QUEUE != 0);
+}
+
+void vdec_video_flush(void) {
+    SDL_AtomicLock(&submit_queue_lock);
+    if (submit_queue != NULL) {
+        video_submit_queue_flush(submit_queue);
+    }
+    SDL_AtomicUnlock(&submit_queue_lock);
+}
 
 DECODER_RENDERER_CALLBACKS ss4s_dec_callbacks = {
         .setup = vdec_delegate_setup,
@@ -141,15 +172,37 @@ int vdec_delegate_setup(int videoFormat, int width, int height, int redrawRate, 
         }
     }
 
-    // Leaving buffer NULL while buffer_size advertises capacity would make vdec_delegate_submit
-    // skip the grow path and memcpy every frame into a NULL pointer, so fail the stream instead.
-    buffer = malloc(DECODER_BUFFER_INITIAL_SIZE);
-    if (buffer == NULL) {
-        commons_log_error("Session", "Failed to allocate %zu byte decode buffer",
-                          (size_t) DECODER_BUFFER_INITIAL_SIZE);
-        return CALLBACKS_SESSION_ERROR_VDEC_ERROR;
+    bool use_submit_queue = vdec_submit_queue_is_enabled();
+    if (use_submit_queue) {
+        video_submit_queue_config_t qcfg = {
+                .initial_buffer_size = DECODER_BUFFER_INITIAL_SIZE,
+                .max_buffer_size = DECODER_BUFFER_MAX_SIZE,
+                .feed_fn = vdec_queue_feed,
+                .error_fn = vdec_queue_error,
+                .userdata = session,
+        };
+        video_submit_queue_t *created = video_submit_queue_create(&qcfg);
+        if (created == NULL) {
+            commons_log_error("Session", "Failed to create video submit handoff queue");
+            return CALLBACKS_SESSION_ERROR_VDEC_ERROR;
+        }
+        SDL_AtomicLock(&submit_queue_lock);
+        submit_queue = created;
+        SDL_AtomicUnlock(&submit_queue_lock);
+        commons_log_info("Session", "Video submit mode: decoupled bounded queue (%d slots)",
+                         VIDEO_SUBMIT_QUEUE_SLOTS);
+    } else {
+        // Leaving buffer NULL while buffer_size advertises capacity would make vdec_delegate_submit
+        // skip the grow path and memcpy every frame into a NULL pointer, so fail the stream instead.
+        buffer = malloc(DECODER_BUFFER_INITIAL_SIZE);
+        if (buffer == NULL) {
+            commons_log_error("Session", "Failed to allocate %zu byte decode buffer",
+                              (size_t) DECODER_BUFFER_INITIAL_SIZE);
+            return CALLBACKS_SESSION_ERROR_VDEC_ERROR;
+        }
+        buffer_size = DECODER_BUFFER_INITIAL_SIZE;
+        commons_log_info("Session", "Video submit mode: direct submit");
     }
-    buffer_size = DECODER_BUFFER_INITIAL_SIZE;
 
     app_t *app = session->app;
     if (app->ss4s.video_cap.transform & SS4S_VIDEO_CAP_TRANSFORM_UI_EXCLUSIVE) {
@@ -166,10 +219,12 @@ int vdec_delegate_setup(int videoFormat, int width, int height, int redrawRate, 
         }
         case SS4S_VIDEO_OPEN_UNSUPPORTED_CODEC:
             // vdec_delegate_cleanup only runs once the video stream has started, so a failed
-            // setup has to release the buffer itself.
+            // setup has to release the buffer/queue itself.
+            vdec_submit_queue_teardown();
             vdec_buffer_free();
             return CALLBACKS_SESSION_ERROR_VDEC_UNSUPPORTED;
         default:
+            vdec_submit_queue_teardown();
             vdec_buffer_free();
             return CALLBACKS_SESSION_ERROR_VDEC_ERROR;
     }
@@ -177,9 +232,34 @@ int vdec_delegate_setup(int videoFormat, int width, int height, int redrawRate, 
 
 void vdec_delegate_cleanup() {
     assert(player != NULL);
+    // Join the submit thread before closing the SS4S video instance or clearing session.
+    vdec_submit_queue_teardown();
     vdec_buffer_free();
     SS4S_PlayerVideoClose(player);
+    player = NULL;
     session = NULL;
+}
+
+static void vdec_submit_queue_teardown(void) {
+    SDL_AtomicLock(&submit_queue_lock);
+    video_submit_queue_t *queue = submit_queue;
+    submit_queue = NULL;
+    SDL_AtomicUnlock(&submit_queue_lock);
+    if (queue == NULL) {
+        return;
+    }
+    video_submit_queue_stats_t qstats;
+    video_submit_queue_get_stats(queue, &qstats);
+    uint64_t avg_wakeup_us = qstats.wakeup_samples > 0 ? (qstats.total_wakeup_us / qstats.wakeup_samples) : 0;
+    commons_log_info("Session",
+                     "Video submit queue summary: submitted=%llu dropped=%llu overwritten=%llu "
+                     "wakeup_avg_us=%llu wakeup_max_us=%llu",
+                     (unsigned long long) qstats.submitted_frames,
+                     (unsigned long long) qstats.dropped_frames,
+                     (unsigned long long) qstats.overwritten_frames,
+                     (unsigned long long) avg_wakeup_us,
+                     (unsigned long long) qstats.max_wakeup_us);
+    video_submit_queue_destroy(queue);
 }
 
 void vdec_buffer_free() {
@@ -189,6 +269,48 @@ void vdec_buffer_free() {
 }
 
 int vdec_delegate_submit(PDECODE_UNIT decodeUnit) {
+    unsigned long ticksms = SDL_GetTicks();
+    if (lastFrameNumber <= 0) {
+        vdec_temp_stats.measurementStartTimestamp = ticksms;
+        lastFrameNumber = decodeUnit->frameNumber;
+    } else {
+        // Any frame number greater than m_LastFrameNumber + 1 represents a dropped frame
+        vdec_temp_stats.networkDroppedFrames += decodeUnit->frameNumber - (lastFrameNumber + 1);
+        vdec_temp_stats.totalFrames += decodeUnit->frameNumber - (lastFrameNumber + 1);
+        lastFrameNumber = decodeUnit->frameNumber;
+    }
+    // Flip stats windows roughly every second
+    if (ticksms - vdec_temp_stats.measurementStartTimestamp > 1000) {
+        if (submit_queue != NULL) {
+            video_submit_queue_take_window_stats(submit_queue, &vdec_temp_stats.submittedFrames,
+                                                 &vdec_temp_stats.totalSubmitTimeUs);
+        }
+        vdec_stat_submit(&vdec_temp_stats, ticksms);
+
+        // Move this window into the last window slot and clear it for next window
+        memset(&vdec_temp_stats, 0, sizeof(vdec_temp_stats));
+        vdec_temp_stats.measurementStartTimestamp = ticksms;
+    }
+
+    vdec_temp_stats.receivedFrames++;
+    vdec_temp_stats.totalFrames++;
+
+    vdec_temp_stats.totalCaptureLatency += decodeUnit->frameHostProcessingLatency;
+    vdec_temp_stats.totalReassemblyTimeUs += (uint32_t) (decodeUnit->enqueueTimeUs - decodeUnit->receiveTimeUs);
+    vdec_stream_info.has_host_latency |= decodeUnit->frameHostProcessingLatency > 0;
+
+    SS4S_VideoFeedFlags flags = SS4S_VIDEO_FEED_DATA_FRAME_START | SS4S_VIDEO_FEED_DATA_FRAME_END;
+    if (decodeUnit->frameType == FRAME_TYPE_IDR) {
+        flags |= SS4S_VIDEO_FEED_DATA_KEYFRAME;
+    }
+
+    if (submit_queue != NULL) {
+        if (vdec_stream_info.width == 0 || vdec_stream_info.height == 0) {
+            stream_info_parse_size(decodeUnit, &vdec_stream_info);
+        }
+        return video_submit_queue_submit(submit_queue, decodeUnit, flags);
+    }
+
     assert(buffer != NULL);
     if ((size_t) decodeUnit->fullLength > buffer_size) {
         if ((size_t) decodeUnit->fullLength > DECODER_BUFFER_MAX_SIZE) {
@@ -210,39 +332,11 @@ int vdec_delegate_submit(PDECODE_UNIT decodeUnit) {
         buffer = new_buffer;
         buffer_size = new_size;
     }
-    unsigned long ticksms = SDL_GetTicks();
-    if (lastFrameNumber <= 0) {
-        vdec_temp_stats.measurementStartTimestamp = ticksms;
-        lastFrameNumber = decodeUnit->frameNumber;
-    } else {
-        // Any frame number greater than m_LastFrameNumber + 1 represents a dropped frame
-        vdec_temp_stats.networkDroppedFrames += decodeUnit->frameNumber - (lastFrameNumber + 1);
-        vdec_temp_stats.totalFrames += decodeUnit->frameNumber - (lastFrameNumber + 1);
-        lastFrameNumber = decodeUnit->frameNumber;
-    }
-    // Flip stats windows roughly every second
-    if (ticksms - vdec_temp_stats.measurementStartTimestamp > 1000) {
-        vdec_stat_submit(&vdec_temp_stats, ticksms);
 
-        // Move this window into the last window slot and clear it for next window
-        memset(&vdec_temp_stats, 0, sizeof(vdec_temp_stats));
-        vdec_temp_stats.measurementStartTimestamp = ticksms;
-    }
-
-    vdec_temp_stats.receivedFrames++;
-    vdec_temp_stats.totalFrames++;
-
-    vdec_temp_stats.totalCaptureLatency += decodeUnit->frameHostProcessingLatency;
-    vdec_temp_stats.totalReassemblyTimeUs += (uint32_t) (decodeUnit->enqueueTimeUs - decodeUnit->receiveTimeUs);
-    vdec_stream_info.has_host_latency |= decodeUnit->frameHostProcessingLatency > 0;
     size_t length = 0;
     for (PLENTRY entry = decodeUnit->bufferList; entry != NULL; entry = entry->next) {
         memcpy(buffer + length, entry->data, entry->length);
         length += entry->length;
-    }
-    SS4S_VideoFeedFlags flags = SS4S_VIDEO_FEED_DATA_FRAME_START | SS4S_VIDEO_FEED_DATA_FRAME_END;
-    if (decodeUnit->frameType == FRAME_TYPE_IDR) {
-        flags |= SS4S_VIDEO_FEED_DATA_KEYFRAME;
     }
     SS4S_VideoFeedResult result = SS4S_PlayerVideoFeed(player, buffer, length, flags);
     if (result == SS4S_VIDEO_FEED_OK) {
