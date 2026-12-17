@@ -82,7 +82,7 @@ DECODER_RENDERER_CALLBACKS ss4s_dec_callbacks = {
         .setup = vdec_delegate_setup,
         .cleanup = vdec_delegate_cleanup,
         .submitDecodeUnit = vdec_delegate_submit,
-        .capabilities = CAPABILITY_DIRECT_SUBMIT,
+        .capabilities = CAPABILITY_DIRECT_SUBMIT | CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC,
 };
 
 static const char *video_format_name(int videoFormat) {
