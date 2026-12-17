@@ -1,0 +1,1 @@
+add_unit_test(test_video_submit_queue test_video_submit_queue.c)
