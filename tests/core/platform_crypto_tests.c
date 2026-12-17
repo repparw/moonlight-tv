@@ -30,7 +30,7 @@ unsigned char plainText[64];
 
 void setUp(void) {
     // set stuff up here
-    cryptoContext = PltCreateCryptoContext();
+    cryptoContext = PltCreateCryptoContext(1);
     for (int i = 0; i < sizeof(plainText); i++) {
         plainText[i] = i * 4;
     }
@@ -67,7 +67,7 @@ void test_aes_gcm_decrypt(void) {
     int plainLength = sizeof(plain);
     size_t tagLength = 16;
     unsigned char encrypted[] = ENCRYPTED_DATA;
-    TEST_ASSERT_TRUE(PltDecryptMessage(cryptoContext, ALGORITHM_AES_GCM, 0, aesKey, sizeof(aesKey), iv, sizeof(iv),
+    TEST_ASSERT_TRUE(PltDecryptMessage(cryptoContext, ALGORITHM_AES_GCM, 0, 0, 0, aesKey, sizeof(aesKey), iv, sizeof(iv),
                                        encrypted, tagLength, encrypted + tagLength, ENCRYPTED_DATA_LEN,
                                        plain, &plainLength));
 
