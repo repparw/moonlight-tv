@@ -9,9 +9,15 @@
 typedef struct mock_decoder_t {
     SDL_mutex *mutex;
     SDL_cond *cond;
+    bool block_before_dequeue;
+    bool block_before_feed;
     bool block_feed;
+    int in_before_dequeue_count;
+    int in_before_feed_count;
     int in_feed_count;
     int fed_count;
+    int decoder_generation;
+    int fed_generations[16];
     unsigned char last_fed_bytes[16][64];
     size_t last_fed_lengths[16];
     SS4S_VideoFeedFlags last_fed_flags[16];
@@ -38,6 +44,28 @@ static void mock_decoder_deinit(mock_decoder_t *dec) {
     SDL_DestroyMutex(dec->mutex);
 }
 
+static void mock_before_dequeue_fn(void *userdata) {
+    mock_decoder_t *dec = userdata;
+    SDL_LockMutex(dec->mutex);
+    dec->in_before_dequeue_count++;
+    SDL_CondBroadcast(dec->cond);
+    while (dec->block_before_dequeue) {
+        SDL_CondWait(dec->cond, dec->mutex);
+    }
+    SDL_UnlockMutex(dec->mutex);
+}
+
+static void mock_before_feed_fn(void *userdata) {
+    mock_decoder_t *dec = userdata;
+    SDL_LockMutex(dec->mutex);
+    dec->in_before_feed_count++;
+    SDL_CondBroadcast(dec->cond);
+    while (dec->block_before_feed) {
+        SDL_CondWait(dec->cond, dec->mutex);
+    }
+    SDL_UnlockMutex(dec->mutex);
+}
+
 static SS4S_VideoFeedResult mock_feed_fn(void *userdata, const unsigned char *data, size_t length,
                                          SS4S_VideoFeedFlags flags) {
     mock_decoder_t *dec = userdata;
@@ -52,6 +80,7 @@ static SS4S_VideoFeedResult mock_feed_fn(void *userdata, const unsigned char *da
         memcpy(dec->last_fed_bytes[dec->fed_count], data, copy_len);
         dec->last_fed_lengths[dec->fed_count] = length;
         dec->last_fed_flags[dec->fed_count] = flags;
+        dec->fed_generations[dec->fed_count] = dec->decoder_generation;
     }
     dec->fed_count++;
     SS4S_VideoFeedResult res = dec->next_result;
@@ -66,6 +95,22 @@ static void mock_error_fn(void *userdata, SS4S_VideoFeedResult result) {
     dec->error_cb_count++;
     dec->last_error_result = result;
     SDL_CondBroadcast(dec->cond);
+    SDL_UnlockMutex(dec->mutex);
+}
+
+static void wait_for_before_dequeue(mock_decoder_t *dec, int target) {
+    SDL_LockMutex(dec->mutex);
+    while (dec->in_before_dequeue_count < target) {
+        SDL_CondWaitTimeout(dec->cond, dec->mutex, 1000);
+    }
+    SDL_UnlockMutex(dec->mutex);
+}
+
+static void wait_for_before_feed(mock_decoder_t *dec, int target) {
+    SDL_LockMutex(dec->mutex);
+    while (dec->in_before_feed_count < target) {
+        SDL_CondWaitTimeout(dec->cond, dec->mutex, 1000);
+    }
     SDL_UnlockMutex(dec->mutex);
 }
 
@@ -396,6 +441,185 @@ void test_clean_teardown_while_busy(void) {
     mock_decoder_deinit(&dec);
 }
 
+void test_back_to_back_submits_with_worker_paused(void) {
+    mock_decoder_t dec;
+    mock_decoder_init(&dec);
+    dec.block_before_dequeue = true;
+
+    video_submit_queue_config_t cfg = {
+        .initial_buffer_size = 64,
+        .max_buffer_size = 256,
+        .feed_fn = mock_feed_fn,
+        .error_fn = mock_error_fn,
+        .clock_us_fn = test_clock_us,
+        .before_dequeue_fn = mock_before_dequeue_fn,
+        .userdata = &dec,
+    };
+    video_submit_queue_t *q = video_submit_queue_create(&cfg);
+    TEST_ASSERT_NOT_NULL(q);
+    wait_for_before_dequeue(&dec, 1);
+
+    // Worker has not dequeued anything yet: both slots start SLOT_FREE.
+    // Frame 1 occupies pending_slot while the second slot is still SLOT_FREE.
+    TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 1, FRAME_TYPE_PFRAME, "PENDING_1"));
+
+    // Frame 2 (non-IDR) arrives before worker dequeues Frame 1 -> must drop with DR_NEED_IDR
+    // instead of reserving the second free slot and asserting/stranding Frame 1.
+    TEST_ASSERT_EQUAL_INT(DR_NEED_IDR, submit_simple_frame(q, 2, FRAME_TYPE_PFRAME, "DROP_2"));
+
+    // Frame 3 (IDR) arrives before worker dequeues Frame 1 -> must overwrite pending_slot.
+    TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 3, FRAME_TYPE_IDR, "OVERWRITE_3_IDR"));
+
+    // Another non-IDR while still paused -> dropped cleanly.
+    TEST_ASSERT_EQUAL_INT(DR_NEED_IDR, submit_simple_frame(q, 4, FRAME_TYPE_PFRAME, "DROP_4"));
+
+    // Release the worker and confirm only the overwriting IDR is fed.
+    SDL_LockMutex(dec.mutex);
+    dec.block_before_dequeue = false;
+    SDL_CondBroadcast(dec.cond);
+    SDL_UnlockMutex(dec.mutex);
+    wait_for_fed_count(&dec, 1);
+
+    TEST_ASSERT_EQUAL_INT(1, dec.fed_count);
+    TEST_ASSERT_EQUAL_MEMORY("OVERWRITE_3_IDR", dec.last_fed_bytes[0], 15);
+
+    video_submit_queue_stats_t stats;
+    video_submit_queue_get_stats(q, &stats);
+    TEST_ASSERT_EQUAL_UINT64(1, stats.submitted_frames);
+    TEST_ASSERT_EQUAL_UINT64(2, stats.dropped_frames);
+    TEST_ASSERT_EQUAL_UINT64(1, stats.overwritten_frames);
+
+    // Verify neither slot was stranded: stall one frame in feed and queue a second behind it.
+    SDL_LockMutex(dec.mutex);
+    dec.block_feed = true;
+    SDL_UnlockMutex(dec.mutex);
+
+    TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 5, FRAME_TYPE_PFRAME, "VERIFY_SLOT_A"));
+    wait_for_in_feed(&dec, 2);
+    TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 6, FRAME_TYPE_PFRAME, "VERIFY_SLOT_B"));
+
+    SDL_LockMutex(dec.mutex);
+    dec.block_feed = false;
+    SDL_CondBroadcast(dec.cond);
+    SDL_UnlockMutex(dec.mutex);
+    wait_for_fed_count(&dec, 3);
+
+    TEST_ASSERT_EQUAL_MEMORY("VERIFY_SLOT_A", dec.last_fed_bytes[1], 13);
+    TEST_ASSERT_EQUAL_MEMORY("VERIFY_SLOT_B", dec.last_fed_bytes[2], 13);
+
+    video_submit_queue_destroy(q);
+    mock_decoder_deinit(&dec);
+}
+
+typedef struct hdr_reload_ctx_t {
+    video_submit_queue_t *queue;
+    mock_decoder_t *dec;
+    bool pause_entering;
+    bool reload_completed;
+} hdr_reload_ctx_t;
+
+static int hdr_reload_thread_proc(void *arg) {
+    hdr_reload_ctx_t *ctx = arg;
+    SDL_LockMutex(ctx->dec->mutex);
+    ctx->pause_entering = true;
+    SDL_CondBroadcast(ctx->dec->cond);
+    SDL_UnlockMutex(ctx->dec->mutex);
+
+    video_submit_queue_pause(ctx->queue);
+
+    SDL_LockMutex(ctx->dec->mutex);
+    ctx->dec->decoder_generation++;
+    ctx->reload_completed = true;
+    SDL_CondBroadcast(ctx->dec->cond);
+    SDL_UnlockMutex(ctx->dec->mutex);
+
+    video_submit_queue_resume(ctx->queue);
+    return 0;
+}
+
+void test_pause_quiesces_worker_at_barrier_before_feed(void) {
+    mock_decoder_t dec;
+    mock_decoder_init(&dec);
+    dec.block_before_feed = true;
+
+    video_submit_queue_config_t cfg = {
+        .initial_buffer_size = 64,
+        .max_buffer_size = 256,
+        .feed_fn = mock_feed_fn,
+        .error_fn = mock_error_fn,
+        .clock_us_fn = test_clock_us,
+        .before_feed_fn = mock_before_feed_fn,
+        .userdata = &dec,
+    };
+    video_submit_queue_t *q = video_submit_queue_create(&cfg);
+    TEST_ASSERT_NOT_NULL(q);
+
+    // Submit an old pre-HDR frame and hold the worker at the barrier immediately after
+    // pending_slot is cleared and queue->mutex is unlocked, right before feed_fn runs.
+    TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 1, FRAME_TYPE_PFRAME, "PRE_HDR_OLD"));
+    wait_for_before_feed(&dec, 1);
+
+    // Start an HDR reload sequence (pause -> reload decoder -> resume) on another thread.
+    hdr_reload_ctx_t reload_ctx = {
+        .queue = q,
+        .dec = &dec,
+        .pause_entering = false,
+        .reload_completed = false,
+    };
+    SDL_Thread *reload_thread = SDL_CreateThread(hdr_reload_thread_proc, "hdr_reload", &reload_ctx);
+    TEST_ASSERT_NOT_NULL(reload_thread);
+
+    SDL_LockMutex(dec.mutex);
+    while (!reload_ctx.pause_entering) {
+        SDL_CondWaitTimeout(dec.cond, dec.mutex, 1000);
+    }
+    SDL_UnlockMutex(dec.mutex);
+
+    // Pause must wait for the worker at the pre-feed barrier; decoder reload must NOT run yet.
+    SDL_Delay(25);
+    SDL_LockMutex(dec.mutex);
+    bool completed_early = reload_ctx.reload_completed;
+    int gen_before_release = dec.decoder_generation;
+    SDL_UnlockMutex(dec.mutex);
+    TEST_ASSERT_FALSE(completed_early);
+    TEST_ASSERT_EQUAL_INT(0, gen_before_release);
+
+    // A frame arriving while paused is dropped cleanly without reaching the decoder.
+    TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 2, FRAME_TYPE_PFRAME, "MID_RELOAD_DROP"));
+
+    // Release the pre-feed barrier: PRE_HDR_OLD must feed into generation 0 (pre-reload),
+    // after which pause unblocks, decoder reloads to generation 1, and resume completes.
+    SDL_LockMutex(dec.mutex);
+    dec.block_before_feed = false;
+    SDL_CondBroadcast(dec.cond);
+    SDL_UnlockMutex(dec.mutex);
+
+    SDL_WaitThread(reload_thread, NULL);
+
+    SDL_LockMutex(dec.mutex);
+    TEST_ASSERT_TRUE(reload_ctx.reload_completed);
+    TEST_ASSERT_EQUAL_INT(1, dec.decoder_generation);
+    TEST_ASSERT_EQUAL_INT(1, dec.fed_count);
+    TEST_ASSERT_EQUAL_INT(0, dec.fed_generations[0]);
+    TEST_ASSERT_EQUAL_MEMORY("PRE_HDR_OLD", dec.last_fed_bytes[0], 11);
+    SDL_UnlockMutex(dec.mutex);
+
+    // First post-reload submit consumes the armed DR_NEED_IDR and feeds into generation 1.
+    TEST_ASSERT_EQUAL_INT(DR_NEED_IDR, submit_simple_frame(q, 3, FRAME_TYPE_PFRAME, "POST_HDR_1"));
+    wait_for_fed_count(&dec, 2);
+    TEST_ASSERT_EQUAL_INT(1, dec.fed_generations[1]);
+    TEST_ASSERT_EQUAL_MEMORY("POST_HDR_1", dec.last_fed_bytes[1], 10);
+
+    // Next submit returns DR_OK and feeds into generation 1.
+    TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 4, FRAME_TYPE_IDR, "POST_HDR_2"));
+    wait_for_fed_count(&dec, 3);
+    TEST_ASSERT_EQUAL_INT(1, dec.fed_generations[2]);
+    TEST_ASSERT_EQUAL_MEMORY("POST_HDR_2", dec.last_fed_bytes[2], 10);
+
+    video_submit_queue_destroy(q);
+    mock_decoder_deinit(&dec);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_resolve_enabled_toggle);
@@ -405,5 +629,7 @@ int main(void) {
     RUN_TEST(test_flush_discards_pending_and_requests_idr_on_resume);
     RUN_TEST(test_request_keyframe_and_fatal_error);
     RUN_TEST(test_clean_teardown_while_busy);
+    RUN_TEST(test_back_to_back_submits_with_worker_paused);
+    RUN_TEST(test_pause_quiesces_worker_at_barrier_before_feed);
     return UNITY_END();
 }

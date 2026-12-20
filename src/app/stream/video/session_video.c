@@ -31,6 +31,7 @@ static SS4S_Player *player = NULL;
 static unsigned char *buffer = NULL;
 static size_t buffer_size = 0;
 static video_submit_queue_t *submit_queue = NULL;
+static int submit_queue_users = 0;
 static SDL_SpinLock submit_queue_lock = 0;
 static int lastFrameNumber;
 // Set when SS4S_PlayerVideoFeed returns NOT_READY (decoder is in an
@@ -101,11 +102,28 @@ bool vdec_submit_queue_is_enabled(void) {
                                               FEATURE_VIDEO_SUBMIT_QUEUE != 0);
 }
 
-void vdec_video_flush(void) {
+void *vdec_video_begin_exclusive(void) {
     SDL_AtomicLock(&submit_queue_lock);
-    if (submit_queue != NULL) {
-        video_submit_queue_flush(submit_queue);
+    video_submit_queue_t *queue = submit_queue;
+    if (queue != NULL) {
+        submit_queue_users++;
     }
+    SDL_AtomicUnlock(&submit_queue_lock);
+    if (queue != NULL) {
+        video_submit_queue_pause(queue);
+    }
+    return queue;
+}
+
+void vdec_video_end_exclusive(void *token) {
+    video_submit_queue_t *queue = token;
+    if (queue == NULL) {
+        return;
+    }
+    video_submit_queue_resume(queue);
+    SDL_AtomicLock(&submit_queue_lock);
+    assert(submit_queue_users > 0);
+    submit_queue_users--;
     SDL_AtomicUnlock(&submit_queue_lock);
 }
 
@@ -247,6 +265,17 @@ static void vdec_submit_queue_teardown(void) {
     SDL_AtomicUnlock(&submit_queue_lock);
     if (queue == NULL) {
         return;
+    }
+    // Wait for any in-flight exclusive op (e.g. streaming_set_hdr) to finish resuming
+    // before destroying the queue and closing the SS4S video instance.
+    for (;;) {
+        SDL_AtomicLock(&submit_queue_lock);
+        int users = submit_queue_users;
+        SDL_AtomicUnlock(&submit_queue_lock);
+        if (users == 0) {
+            break;
+        }
+        SDL_Delay(1);
     }
     video_submit_queue_stats_t qstats;
     video_submit_queue_get_stats(queue, &qstats);

@@ -15,6 +15,7 @@ typedef SS4S_VideoFeedResult (*video_submit_feed_fn)(void *userdata, const unsig
                                                      SS4S_VideoFeedFlags flags);
 typedef void (*video_submit_error_fn)(void *userdata, SS4S_VideoFeedResult result);
 typedef uint64_t (*video_submit_clock_us_fn)(void);
+typedef void (*video_submit_hook_fn)(void *userdata);
 
 typedef struct video_submit_queue_config_t {
     size_t initial_buffer_size;
@@ -22,6 +23,8 @@ typedef struct video_submit_queue_config_t {
     video_submit_feed_fn feed_fn;
     video_submit_error_fn error_fn;
     video_submit_clock_us_fn clock_us_fn;
+    video_submit_hook_fn before_dequeue_fn;
+    video_submit_hook_fn before_feed_fn;
     void *userdata;
 } video_submit_queue_config_t;
 
@@ -56,6 +59,19 @@ int video_submit_queue_submit(video_submit_queue_t *queue, PDECODE_UNIT decode_u
  * submitted after reload.
  */
 void video_submit_queue_flush(video_submit_queue_t *queue);
+
+/**
+ * Flush any queued frame, advance the flush epoch, and block until any in-flight
+ * worker feed completes. While paused, the submit thread will not dequeue or feed
+ * frames and incoming submits are dropped with DR_NEED_IDR armed for resume.
+ * Pair with video_submit_queue_resume().
+ */
+void video_submit_queue_pause(video_submit_queue_t *queue);
+
+/**
+ * Resume the submit thread after an exclusive decoder operation completes.
+ */
+void video_submit_queue_resume(video_submit_queue_t *queue);
 
 /**
  * Atomically read and reset the per-window submitted frame count and submit time sum.

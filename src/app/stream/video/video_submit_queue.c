@@ -32,10 +32,14 @@ struct video_submit_queue_t {
     video_submit_feed_fn feed_fn;
     video_submit_error_fn error_fn;
     video_submit_clock_us_fn clock_us_fn;
+    video_submit_hook_fn before_dequeue_fn;
+    video_submit_hook_fn before_feed_fn;
     void *userdata;
 
     int pending_slot;
+    int pause_count;
     uint64_t flush_epoch;
+    bool worker_in_feed;
     bool stopping;
     bool fatal_error;
     bool need_idr_on_resume;
@@ -47,6 +51,7 @@ struct video_submit_queue_t {
 
     SDL_mutex *mutex;
     SDL_cond *cond;
+    SDL_cond *quiesce_cond;
     SDL_Thread *thread;
 };
 
@@ -90,9 +95,12 @@ static void discard_pending_locked(video_submit_queue_t *queue, bool count_drop)
 
 static int submit_thread_proc(void *arg) {
     video_submit_queue_t *queue = arg;
+    if (queue->before_dequeue_fn != NULL) {
+        queue->before_dequeue_fn(queue->userdata);
+    }
     SDL_LockMutex(queue->mutex);
     while (!queue->stopping) {
-        while (!queue->stopping && queue->pending_slot < 0) {
+        while (!queue->stopping && (queue->pause_count > 0 || queue->pending_slot < 0)) {
             SDL_CondWait(queue->cond, queue->mutex);
         }
         if (queue->stopping) {
@@ -102,6 +110,7 @@ static int submit_thread_proc(void *arg) {
         queue->pending_slot = -1;
         video_submit_slot_t *slot = &queue->slots[slot_idx];
         slot->state = SLOT_IN_FLIGHT;
+        queue->worker_in_feed = true;
 
         const unsigned char *data = slot->data;
         size_t length = slot->length;
@@ -109,6 +118,10 @@ static int submit_thread_proc(void *arg) {
         uint64_t enqueue_time_us = slot->enqueue_time_us;
         uint64_t queue_push_time_us = slot->queue_push_time_us;
         SDL_UnlockMutex(queue->mutex);
+
+        if (queue->before_feed_fn != NULL) {
+            queue->before_feed_fn(queue->userdata);
+        }
 
         uint64_t wakeup_now = queue->clock_us_fn();
         uint64_t wakeup_us = wakeup_now > queue_push_time_us ? (wakeup_now - queue_push_time_us) : 0;
@@ -118,6 +131,7 @@ static int submit_thread_proc(void *arg) {
 
         SDL_LockMutex(queue->mutex);
         slot->state = SLOT_FREE;
+        queue->worker_in_feed = false;
         queue->stats.wakeup_samples++;
         queue->stats.total_wakeup_us += wakeup_us;
         if (wakeup_us > queue->stats.max_wakeup_us) {
@@ -146,12 +160,15 @@ static int submit_thread_proc(void *arg) {
             bool should_notify = !queue->fatal_error && !queue->stopping;
             queue->fatal_error = true;
             discard_pending_locked(queue, false);
+            SDL_CondBroadcast(queue->quiesce_cond);
             if (should_notify && queue->error_fn != NULL) {
                 SDL_UnlockMutex(queue->mutex);
                 queue->error_fn(queue->userdata, result);
                 SDL_LockMutex(queue->mutex);
             }
+            continue;
         }
+        SDL_CondBroadcast(queue->quiesce_cond);
     }
     SDL_UnlockMutex(queue->mutex);
     return 0;
@@ -172,6 +189,8 @@ video_submit_queue_t *video_submit_queue_create(const video_submit_queue_config_
     queue->feed_fn = config->feed_fn;
     queue->error_fn = config->error_fn;
     queue->clock_us_fn = config->clock_us_fn != NULL ? config->clock_us_fn : default_clock_us;
+    queue->before_dequeue_fn = config->before_dequeue_fn;
+    queue->before_feed_fn = config->before_feed_fn;
     queue->userdata = config->userdata;
     queue->pending_slot = -1;
 
@@ -186,7 +205,8 @@ video_submit_queue_t *video_submit_queue_create(const video_submit_queue_config_
 
     queue->mutex = SDL_CreateMutex();
     queue->cond = SDL_CreateCond();
-    if (queue->mutex == NULL || queue->cond == NULL) {
+    queue->quiesce_cond = SDL_CreateCond();
+    if (queue->mutex == NULL || queue->cond == NULL || queue->quiesce_cond == NULL) {
         goto fail;
     }
 
@@ -197,6 +217,9 @@ video_submit_queue_t *video_submit_queue_create(const video_submit_queue_config_
     return queue;
 
 fail:
+    if (queue->quiesce_cond != NULL) {
+        SDL_DestroyCond(queue->quiesce_cond);
+    }
     if (queue->cond != NULL) {
         SDL_DestroyCond(queue->cond);
     }
@@ -227,6 +250,7 @@ void video_submit_queue_destroy(video_submit_queue_t *queue) {
         queue->slots[i].data = NULL;
         queue->slots[i].capacity = 0;
     }
+    SDL_DestroyCond(queue->quiesce_cond);
     SDL_DestroyCond(queue->cond);
     SDL_DestroyMutex(queue->mutex);
     free(queue);
@@ -243,28 +267,43 @@ int video_submit_queue_submit(video_submit_queue_t *queue, PDECODE_UNIT decode_u
     }
 
     SDL_LockMutex(queue->mutex);
-    bool request_idr = queue->pending_need_idr;
-    queue->pending_need_idr = false;
-
     if (queue->stopping || queue->fatal_error) {
         SDL_UnlockMutex(queue->mutex);
         return DR_OK;
     }
-
-    int slot_idx = find_free_slot_locked(queue);
-    if (slot_idx >= 0) {
-        queue->slots[slot_idx].state = SLOT_PRODUCER;
-    } else if (decode_unit->frameType == FRAME_TYPE_IDR && queue->pending_slot >= 0) {
-        // Queue is full (1 in-flight + 1 pending). Replace the stale pending frame with the fresh IDR.
-        slot_idx = queue->pending_slot;
-        queue->pending_slot = -1;
-        queue->slots[slot_idx].state = SLOT_PRODUCER;
-        queue->stats.overwritten_frames++;
-    } else {
-        // Strictly bounded: drop non-IDR frame with explicit DR_NEED_IDR to prevent latency growth.
+    if (queue->pause_count > 0) {
+        queue->need_idr_on_resume = true;
         queue->stats.dropped_frames++;
         SDL_UnlockMutex(queue->mutex);
-        return DR_NEED_IDR;
+        return DR_OK;
+    }
+
+    bool request_idr = queue->pending_need_idr;
+    queue->pending_need_idr = false;
+
+    int slot_idx = -1;
+    if (queue->pending_slot >= 0) {
+        if (decode_unit->frameType == FRAME_TYPE_IDR) {
+            // Pending slot is already occupied (worker paused or stalled). Replace the stale pending frame with the fresh IDR.
+            slot_idx = queue->pending_slot;
+            queue->pending_slot = -1;
+            queue->slots[slot_idx].state = SLOT_PRODUCER;
+            queue->stats.overwritten_frames++;
+        } else {
+            // Strictly bounded (at most 1 pending frame): drop non-IDR with explicit DR_NEED_IDR.
+            queue->stats.dropped_frames++;
+            SDL_UnlockMutex(queue->mutex);
+            return DR_NEED_IDR;
+        }
+    } else {
+        slot_idx = find_free_slot_locked(queue);
+        if (slot_idx >= 0) {
+            queue->slots[slot_idx].state = SLOT_PRODUCER;
+        } else {
+            queue->stats.dropped_frames++;
+            SDL_UnlockMutex(queue->mutex);
+            return DR_NEED_IDR;
+        }
     }
 
     uint64_t epoch = queue->flush_epoch;
@@ -305,11 +344,16 @@ int video_submit_queue_submit(video_submit_queue_t *queue, PDECODE_UNIT decode_u
     slot->queue_push_time_us = queue->clock_us_fn();
 
     SDL_LockMutex(queue->mutex);
-    if (queue->stopping || queue->fatal_error || epoch != queue->flush_epoch) {
+    if (queue->stopping || queue->fatal_error || queue->pause_count > 0 || epoch != queue->flush_epoch) {
         slot->state = SLOT_FREE;
-        if (epoch != queue->flush_epoch && !queue->stopping) {
+        if ((queue->pause_count > 0 || epoch != queue->flush_epoch) && !queue->stopping) {
             queue->need_idr_on_resume = true;
             queue->stats.dropped_frames++;
+        }
+        if (request_idr && queue->pause_count > 0) {
+            queue->pending_need_idr = true;
+            SDL_UnlockMutex(queue->mutex);
+            return DR_OK;
         }
         SDL_UnlockMutex(queue->mutex);
         return request_idr ? DR_NEED_IDR : DR_OK;
@@ -333,6 +377,44 @@ void video_submit_queue_flush(video_submit_queue_t *queue) {
     if (queue->pending_slot >= 0) {
         discard_pending_locked(queue, true);
         queue->need_idr_on_resume = true;
+    }
+    SDL_UnlockMutex(queue->mutex);
+}
+
+void video_submit_queue_pause(video_submit_queue_t *queue) {
+    if (queue == NULL) {
+        return;
+    }
+    SDL_LockMutex(queue->mutex);
+    queue->pause_count++;
+    queue->flush_epoch++;
+    if (queue->pending_slot >= 0) {
+        discard_pending_locked(queue, true);
+        queue->need_idr_on_resume = true;
+    }
+    if (queue->worker_in_feed) {
+        queue->need_idr_on_resume = true;
+        while (queue->worker_in_feed) {
+            SDL_CondWait(queue->quiesce_cond, queue->mutex);
+        }
+    }
+    SDL_UnlockMutex(queue->mutex);
+}
+
+void video_submit_queue_resume(video_submit_queue_t *queue) {
+    if (queue == NULL) {
+        return;
+    }
+    SDL_LockMutex(queue->mutex);
+    assert(queue->pause_count > 0);
+    queue->flush_epoch++;
+    if (queue->pending_slot >= 0) {
+        discard_pending_locked(queue, true);
+        queue->need_idr_on_resume = true;
+    }
+    queue->pause_count--;
+    if (queue->pause_count == 0) {
+        SDL_CondBroadcast(queue->cond);
     }
     SDL_UnlockMutex(queue->mutex);
 }

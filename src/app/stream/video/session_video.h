@@ -19,11 +19,14 @@ int vdec_stats_epoch(void);
 bool vdec_submit_queue_is_enabled(void);
 
 /**
- * Flush any queued frames in the async handoff queue (no-op in direct submit mode).
- * Call around exclusive decoder operations (e.g. SetHDRInfo / SizeChanged) so stale
- * pre-reload frames are not submitted after the decoder reloads.
+ * Flush and quiesce the async video submit worker across an exclusive decoder
+ * operation (e.g. SetHDRInfo / SizeChanged) so no stale pre-reload frame can
+ * reach the reloaded decoder. No-op (returns NULL) in direct submit mode.
+ * Always pair with vdec_video_end_exclusive() using the returned token.
  */
-void vdec_video_flush(void);
+void *vdec_video_begin_exclusive(void);
+
+void vdec_video_end_exclusive(void *token);
 
 extern DECODER_RENDERER_CALLBACKS ss4s_dec_callbacks;
 

@@ -206,7 +206,7 @@ void streaming_enter_overlay(session_t *session, int x, int y, int w, int h) {
 
 void streaming_set_hdr(session_t *session, bool hdr) {
     commons_log_info("Session", "HDR is %s", hdr ? "enabled" : "disabled");
-    vdec_video_flush();
+    void *exclusive_token = vdec_video_begin_exclusive();
     SS_HDR_METADATA hdr_metadata;
     if (!hdr) {
         SS4S_PlayerVideoSetHDRInfo(session->player, NULL);
@@ -245,7 +245,7 @@ void streaming_set_hdr(session_t *session, bool hdr) {
         populate_hdr_info_vui(&info, &session->config.stream);
         SS4S_PlayerVideoSetHDRInfo(session->player, &info);
     }
-    vdec_video_flush();
+    vdec_video_end_exclusive(exclusive_token);
 }
 
 void streaming_error(session_t *session, int code, const char *fmt, ...) {
