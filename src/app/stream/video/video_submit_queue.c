@@ -42,8 +42,8 @@ struct video_submit_queue_t {
     bool worker_in_feed;
     bool stopping;
     bool fatal_error;
-    bool need_idr_on_resume;
-    bool pending_need_idr;
+    bool awaiting_idr;
+    bool need_idr_request;
 
     uint32_t window_submitted_frames;
     uint32_t window_submit_time_us;
@@ -144,16 +144,18 @@ static int submit_thread_proc(void *arg) {
             if (after_feed_us >= enqueue_time_us) {
                 queue->window_submit_time_us += (uint32_t) (after_feed_us - enqueue_time_us);
             }
-            if (queue->need_idr_on_resume) {
-                queue->need_idr_on_resume = false;
-                queue->pending_need_idr = true;
-            }
         } else if (result == SS4S_VIDEO_FEED_REQUEST_KEYFRAME) {
-            queue->pending_need_idr = true;
+            if (queue->pending_slot < 0 || queue->slots[queue->pending_slot].frame_type != FRAME_TYPE_IDR) {
+                queue->awaiting_idr = true;
+                queue->need_idr_request = true;
+                queue->flush_epoch++;
+                discard_pending_locked(queue, true);
+            }
         } else if (result == SS4S_VIDEO_FEED_NOT_READY) {
             // Decoder is in an exclusive op (SetHDRInfo / SizeChanged). Drop any queued
-            // stale frames and request one IDR once feeding resumes.
-            queue->need_idr_on_resume = true;
+            // stale frames and suppress dependent pictures until a keyframe arrives.
+            queue->awaiting_idr = true;
+            queue->need_idr_request = true;
             queue->flush_epoch++;
             discard_pending_locked(queue, true);
         } else {
@@ -263,6 +265,13 @@ int video_submit_queue_submit(video_submit_queue_t *queue, PDECODE_UNIT decode_u
     if (decode_unit->fullLength < 0 || (size_t) decode_unit->fullLength > queue->max_buffer_size) {
         commons_log_error("Session", "Decode unit %d bytes exceeds %zu byte cap, dropping",
                           decode_unit->fullLength, queue->max_buffer_size);
+        SDL_LockMutex(queue->mutex);
+        if (!queue->stopping && !queue->fatal_error) {
+            queue->awaiting_idr = true;
+            queue->need_idr_request = false;
+            queue->stats.dropped_frames++;
+        }
+        SDL_UnlockMutex(queue->mutex);
         return DR_NEED_IDR;
     }
 
@@ -272,14 +281,19 @@ int video_submit_queue_submit(video_submit_queue_t *queue, PDECODE_UNIT decode_u
         return DR_OK;
     }
     if (queue->pause_count > 0) {
-        queue->need_idr_on_resume = true;
+        queue->awaiting_idr = true;
+        queue->need_idr_request = true;
         queue->stats.dropped_frames++;
         SDL_UnlockMutex(queue->mutex);
         return DR_OK;
     }
-
-    bool request_idr = queue->pending_need_idr;
-    queue->pending_need_idr = false;
+    if (queue->awaiting_idr && decode_unit->frameType != FRAME_TYPE_IDR) {
+        bool request_idr = queue->need_idr_request;
+        queue->need_idr_request = false;
+        queue->stats.dropped_frames++;
+        SDL_UnlockMutex(queue->mutex);
+        return request_idr ? DR_NEED_IDR : DR_OK;
+    }
 
     int slot_idx = -1;
     if (queue->pending_slot >= 0) {
@@ -291,6 +305,8 @@ int video_submit_queue_submit(video_submit_queue_t *queue, PDECODE_UNIT decode_u
             queue->stats.overwritten_frames++;
         } else {
             // Strictly bounded (at most 1 pending frame): drop non-IDR with explicit DR_NEED_IDR.
+            queue->awaiting_idr = true;
+            queue->need_idr_request = false;
             queue->stats.dropped_frames++;
             SDL_UnlockMutex(queue->mutex);
             return DR_NEED_IDR;
@@ -300,6 +316,8 @@ int video_submit_queue_submit(video_submit_queue_t *queue, PDECODE_UNIT decode_u
         if (slot_idx >= 0) {
             queue->slots[slot_idx].state = SLOT_PRODUCER;
         } else {
+            queue->awaiting_idr = true;
+            queue->need_idr_request = false;
             queue->stats.dropped_frames++;
             SDL_UnlockMutex(queue->mutex);
             return DR_NEED_IDR;
@@ -323,6 +341,11 @@ int video_submit_queue_submit(video_submit_queue_t *queue, PDECODE_UNIT decode_u
             commons_log_error("Session", "Failed to grow submit slot buffer to %zu bytes", new_size);
             SDL_LockMutex(queue->mutex);
             slot->state = SLOT_FREE;
+            if (!queue->stopping && !queue->fatal_error) {
+                queue->awaiting_idr = true;
+                queue->need_idr_request = false;
+                queue->stats.dropped_frames++;
+            }
             SDL_UnlockMutex(queue->mutex);
             return DR_NEED_IDR;
         }
@@ -346,26 +369,26 @@ int video_submit_queue_submit(video_submit_queue_t *queue, PDECODE_UNIT decode_u
     SDL_LockMutex(queue->mutex);
     if (queue->stopping || queue->fatal_error || queue->pause_count > 0 || epoch != queue->flush_epoch) {
         slot->state = SLOT_FREE;
-        if ((queue->pause_count > 0 || epoch != queue->flush_epoch) && !queue->stopping) {
-            queue->need_idr_on_resume = true;
+        if ((queue->pause_count > 0 || epoch != queue->flush_epoch) && !queue->stopping && !queue->fatal_error) {
+            queue->awaiting_idr = true;
+            queue->need_idr_request = true;
             queue->stats.dropped_frames++;
         }
-        if (request_idr && queue->pause_count > 0) {
-            queue->pending_need_idr = true;
-            SDL_UnlockMutex(queue->mutex);
-            return DR_OK;
-        }
         SDL_UnlockMutex(queue->mutex);
-        return request_idr ? DR_NEED_IDR : DR_OK;
+        return DR_OK;
     }
 
     assert(queue->pending_slot == -1);
     slot->state = SLOT_PENDING;
     queue->pending_slot = slot_idx;
+    if (decode_unit->frameType == FRAME_TYPE_IDR) {
+        queue->awaiting_idr = false;
+        queue->need_idr_request = false;
+    }
     SDL_CondSignal(queue->cond);
     SDL_UnlockMutex(queue->mutex);
 
-    return request_idr ? DR_NEED_IDR : DR_OK;
+    return DR_OK;
 }
 
 void video_submit_queue_flush(video_submit_queue_t *queue) {
@@ -376,7 +399,8 @@ void video_submit_queue_flush(video_submit_queue_t *queue) {
     queue->flush_epoch++;
     if (queue->pending_slot >= 0) {
         discard_pending_locked(queue, true);
-        queue->need_idr_on_resume = true;
+        queue->awaiting_idr = true;
+        queue->need_idr_request = true;
     }
     SDL_UnlockMutex(queue->mutex);
 }
@@ -388,15 +412,13 @@ void video_submit_queue_pause(video_submit_queue_t *queue) {
     SDL_LockMutex(queue->mutex);
     queue->pause_count++;
     queue->flush_epoch++;
+    queue->awaiting_idr = true;
+    queue->need_idr_request = true;
     if (queue->pending_slot >= 0) {
         discard_pending_locked(queue, true);
-        queue->need_idr_on_resume = true;
     }
-    if (queue->worker_in_feed) {
-        queue->need_idr_on_resume = true;
-        while (queue->worker_in_feed) {
-            SDL_CondWait(queue->quiesce_cond, queue->mutex);
-        }
+    while (queue->worker_in_feed) {
+        SDL_CondWait(queue->quiesce_cond, queue->mutex);
     }
     SDL_UnlockMutex(queue->mutex);
 }
@@ -410,7 +432,8 @@ void video_submit_queue_resume(video_submit_queue_t *queue) {
     queue->flush_epoch++;
     if (queue->pending_slot >= 0) {
         discard_pending_locked(queue, true);
-        queue->need_idr_on_resume = true;
+        queue->awaiting_idr = true;
+        queue->need_idr_request = true;
     }
     queue->pause_count--;
     if (queue->pause_count == 0) {

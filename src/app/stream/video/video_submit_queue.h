@@ -56,14 +56,17 @@ int video_submit_queue_submit(video_submit_queue_t *queue, PDECODE_UNIT decode_u
 /**
  * Discard any queued (not yet submitted) frame and advance the flush epoch so frames
  * mid-assembly during an exclusive decoder op (HDR toggle, resolution change) are not
- * submitted after reload.
+ * submitted after reload. If a queued frame is discarded, dependent non-IDR frames
+ * are suppressed until a keyframe arrives.
  */
 void video_submit_queue_flush(video_submit_queue_t *queue);
 
 /**
  * Flush any queued frame, advance the flush epoch, and block until any in-flight
  * worker feed completes. While paused, the submit thread will not dequeue or feed
- * frames and incoming submits are dropped with DR_NEED_IDR armed for resume.
+ * frames and incoming submits are dropped; after resume, dependent non-IDR frames
+ * are suppressed (requesting DR_NEED_IDR on the first post-gap P-frame) until an
+ * arriving IDR satisfies recovery.
  * Pair with video_submit_queue_resume().
  */
 void video_submit_queue_pause(video_submit_queue_t *queue);

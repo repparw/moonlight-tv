@@ -307,21 +307,91 @@ void test_not_ready_discards_stale_and_requests_single_idr_on_resume(void) {
     SDL_Delay(20);
     TEST_ASSERT_EQUAL_INT(1, dec.fed_count); // Frame 2 was NOT fed
 
-    // Decoder reload completes -> next feed succeeds and arms a single DR_NEED_IDR
+    // Decoder reload completes -> dependent P-frames must be suppressed until an IDR arrives,
+    // requesting recovery (DR_NEED_IDR) on the first post-gap P-frame only.
     SDL_LockMutex(dec.mutex);
     dec.next_result = SS4S_VIDEO_FEED_OK;
     SDL_UnlockMutex(dec.mutex);
 
-    TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 3, FRAME_TYPE_PFRAME, "POST_HDR_1"));
-    wait_for_fed_count(&dec, 2);
-    SDL_Delay(10);
+    // First post-gap P-frame (P3): suppressed (not fed), requests recovery with DR_NEED_IDR.
+    TEST_ASSERT_EQUAL_INT(DR_NEED_IDR, submit_simple_frame(q, 3, FRAME_TYPE_PFRAME, "POST_HDR_P3"));
+    // Second post-gap P-frame (P4): suppressed (not fed), returns DR_OK (no duplicate request).
+    TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 4, FRAME_TYPE_PFRAME, "POST_HDR_P4"));
+    SDL_Delay(20);
+    TEST_ASSERT_EQUAL_INT(1, dec.fed_count); // Neither P3 nor P4 reached the decoder
 
-    // Next submit consumes the single DR_NEED_IDR; the one after returns DR_OK
-    TEST_ASSERT_EQUAL_INT(DR_NEED_IDR, submit_simple_frame(q, 4, FRAME_TYPE_PFRAME, "POST_HDR_2"));
+    // Arriving IDR (IDR5): satisfies recovery, returns DR_OK, and reaches the decoder.
+    TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 5, FRAME_TYPE_IDR, "POST_HDR_IDR5"));
+    wait_for_fed_count(&dec, 2);
+
+    // Subsequent dependent P-frame (P6) after IDR5: returns DR_OK and reaches the decoder.
+    TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 6, FRAME_TYPE_PFRAME, "POST_HDR_P6"));
     wait_for_fed_count(&dec, 3);
-    SDL_Delay(10);
-    TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 5, FRAME_TYPE_IDR, "POST_HDR_3"));
-    wait_for_fed_count(&dec, 4);
+
+    // Assert exact frame sequence that reached the decoder: [PRE_HDR_1, POST_HDR_IDR5, POST_HDR_P6]
+    TEST_ASSERT_EQUAL_INT(3, dec.fed_count);
+    TEST_ASSERT_EQUAL_UINT(9, dec.last_fed_lengths[0]);
+    TEST_ASSERT_EQUAL_MEMORY("PRE_HDR_1", dec.last_fed_bytes[0], 9);
+    TEST_ASSERT_EQUAL_UINT(13, dec.last_fed_lengths[1]);
+    TEST_ASSERT_EQUAL_MEMORY("POST_HDR_IDR5", dec.last_fed_bytes[1], 13);
+    TEST_ASSERT_TRUE((dec.last_fed_flags[1] & SS4S_VIDEO_FEED_DATA_KEYFRAME) != 0);
+    TEST_ASSERT_EQUAL_UINT(11, dec.last_fed_lengths[2]);
+    TEST_ASSERT_EQUAL_MEMORY("POST_HDR_P6", dec.last_fed_bytes[2], 11);
+
+    video_submit_queue_stats_t stats;
+    video_submit_queue_get_stats(q, &stats);
+    TEST_ASSERT_EQUAL_UINT64(2, stats.submitted_frames); // IDR5 + P6 (PRE_HDR_1 returned NOT_READY)
+    TEST_ASSERT_EQUAL_UINT64(3, stats.dropped_frames);   // PRE_HDR_2_STALE + P3 + P4
+
+    video_submit_queue_destroy(q);
+    mock_decoder_deinit(&dec);
+}
+
+void test_not_ready_satisfied_by_immediate_idr(void) {
+    mock_decoder_t dec;
+    mock_decoder_init(&dec);
+    dec.block_feed = true;
+    dec.next_result = SS4S_VIDEO_FEED_NOT_READY;
+
+    video_submit_queue_config_t cfg = {
+        .initial_buffer_size = 64,
+        .max_buffer_size = 256,
+        .feed_fn = mock_feed_fn,
+        .error_fn = mock_error_fn,
+        .clock_us_fn = test_clock_us,
+        .userdata = &dec,
+    };
+    video_submit_queue_t *q = video_submit_queue_create(&cfg);
+    TEST_ASSERT_NOT_NULL(q);
+
+    TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 1, FRAME_TYPE_PFRAME, "PRE_HDR_1"));
+    wait_for_in_feed(&dec, 1);
+    TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 2, FRAME_TYPE_PFRAME, "PRE_HDR_2_STALE"));
+
+    SDL_LockMutex(dec.mutex);
+    dec.block_feed = false;
+    SDL_CondBroadcast(dec.cond);
+    SDL_UnlockMutex(dec.mutex);
+    wait_for_fed_count(&dec, 1);
+    SDL_Delay(20);
+    TEST_ASSERT_EQUAL_INT(1, dec.fed_count);
+
+    SDL_LockMutex(dec.mutex);
+    dec.next_result = SS4S_VIDEO_FEED_OK;
+    SDL_UnlockMutex(dec.mutex);
+
+    // An arriving IDR immediately after the gap satisfies recovery directly (returns DR_OK, not DR_NEED_IDR).
+    TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 3, FRAME_TYPE_IDR, "POST_HDR_IDR3"));
+    wait_for_fed_count(&dec, 2);
+
+    // Subsequent P-frame flows normally without suppression or spurious DR_NEED_IDR.
+    TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 4, FRAME_TYPE_PFRAME, "POST_HDR_P4"));
+    wait_for_fed_count(&dec, 3);
+
+    TEST_ASSERT_EQUAL_INT(3, dec.fed_count);
+    TEST_ASSERT_EQUAL_MEMORY("PRE_HDR_1", dec.last_fed_bytes[0], 9);
+    TEST_ASSERT_EQUAL_MEMORY("POST_HDR_IDR3", dec.last_fed_bytes[1], 13);
+    TEST_ASSERT_EQUAL_MEMORY("POST_HDR_P4", dec.last_fed_bytes[2], 11);
 
     video_submit_queue_destroy(q);
     mock_decoder_deinit(&dec);
@@ -358,9 +428,19 @@ void test_flush_discards_pending_and_requests_idr_on_resume(void) {
     SDL_Delay(20);
 
     TEST_ASSERT_EQUAL_INT(1, dec.fed_count); // PENDING_STALE was never fed
-    // Because Frame 1 finished with OK while need_idr_on_resume was set by flush, next submit gets DR_NEED_IDR
-    TEST_ASSERT_EQUAL_INT(DR_NEED_IDR, submit_simple_frame(q, 3, FRAME_TYPE_PFRAME, "AFTER_FLUSH"));
+    // First post-flush P-frame requests DR_NEED_IDR and is suppressed; next P-frame is suppressed with DR_OK.
+    TEST_ASSERT_EQUAL_INT(DR_NEED_IDR, submit_simple_frame(q, 3, FRAME_TYPE_PFRAME, "AFTER_FLUSH_P3"));
+    TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 4, FRAME_TYPE_PFRAME, "AFTER_FLUSH_P4"));
+    SDL_Delay(20);
+    TEST_ASSERT_EQUAL_INT(1, dec.fed_count); // Neither post-flush P-frame reached the decoder
+
+    // Arriving IDR satisfies recovery and reaches the decoder.
+    TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 5, FRAME_TYPE_IDR, "AFTER_FLUSH_IDR5"));
     wait_for_fed_count(&dec, 2);
+
+    TEST_ASSERT_EQUAL_INT(2, dec.fed_count);
+    TEST_ASSERT_EQUAL_MEMORY("IN_FLIGHT", dec.last_fed_bytes[0], 9);
+    TEST_ASSERT_EQUAL_MEMORY("AFTER_FLUSH_IDR5", dec.last_fed_bytes[1], 16);
 
     video_submit_queue_destroy(q);
     mock_decoder_deinit(&dec);
@@ -386,12 +466,19 @@ void test_request_keyframe_and_fatal_error(void) {
     wait_for_fed_count(&dec, 1);
     SDL_Delay(10);
 
-    // REQUEST_KEYFRAME propagates DR_NEED_IDR on next submit
+    // REQUEST_KEYFRAME suppresses dependent P-frames and propagates DR_NEED_IDR on the first post-gap P-frame.
     SDL_LockMutex(dec.mutex);
     dec.next_result = SS4S_VIDEO_FEED_ERROR;
     SDL_UnlockMutex(dec.mutex);
-    TEST_ASSERT_EQUAL_INT(DR_NEED_IDR, submit_simple_frame(q, 2, FRAME_TYPE_IDR, "F2"));
+    TEST_ASSERT_EQUAL_INT(DR_NEED_IDR, submit_simple_frame(q, 2, FRAME_TYPE_PFRAME, "F2_SUPPRESSED"));
+    SDL_Delay(20);
+    TEST_ASSERT_EQUAL_INT(1, dec.fed_count);
+
+    // Arriving IDR satisfies recovery, returns DR_OK, reaches decoder, and triggers fatal error callback.
+    TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 3, FRAME_TYPE_IDR, "F3_IDR"));
     wait_for_fed_count(&dec, 2);
+    TEST_ASSERT_EQUAL_MEMORY("F1", dec.last_fed_bytes[0], 2);
+    TEST_ASSERT_EQUAL_MEMORY("F3_IDR", dec.last_fed_bytes[1], 6);
 
     SDL_LockMutex(dec.mutex);
     while (dec.error_cb_count < 1) {
@@ -489,12 +576,13 @@ void test_back_to_back_submits_with_worker_paused(void) {
     TEST_ASSERT_EQUAL_UINT64(2, stats.dropped_frames);
     TEST_ASSERT_EQUAL_UINT64(1, stats.overwritten_frames);
 
-    // Verify neither slot was stranded: stall one frame in feed and queue a second behind it.
+    // Verify neither slot was stranded: recover with an IDR into slot A, stall it in feed,
+    // and queue a dependent P-frame into slot B behind it.
     SDL_LockMutex(dec.mutex);
     dec.block_feed = true;
     SDL_UnlockMutex(dec.mutex);
 
-    TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 5, FRAME_TYPE_PFRAME, "VERIFY_SLOT_A"));
+    TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 5, FRAME_TYPE_IDR, "VERIFY_SLOT_A"));
     wait_for_in_feed(&dec, 2);
     TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 6, FRAME_TYPE_PFRAME, "VERIFY_SLOT_B"));
 
@@ -604,17 +692,24 @@ void test_pause_quiesces_worker_at_barrier_before_feed(void) {
     TEST_ASSERT_EQUAL_MEMORY("PRE_HDR_OLD", dec.last_fed_bytes[0], 11);
     SDL_UnlockMutex(dec.mutex);
 
-    // First post-reload submit consumes the armed DR_NEED_IDR and feeds into generation 1.
-    TEST_ASSERT_EQUAL_INT(DR_NEED_IDR, submit_simple_frame(q, 3, FRAME_TYPE_PFRAME, "POST_HDR_1"));
+    // Post-reload dependent P-frames are suppressed until a keyframe arrives:
+    // first post-reload P-frame requests DR_NEED_IDR, second returns DR_OK, neither reaches generation 1.
+    TEST_ASSERT_EQUAL_INT(DR_NEED_IDR, submit_simple_frame(q, 3, FRAME_TYPE_PFRAME, "POST_HDR_P3"));
+    TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 4, FRAME_TYPE_PFRAME, "POST_HDR_P4"));
+    SDL_Delay(20);
+    TEST_ASSERT_EQUAL_INT(1, dec.fed_count);
+
+    // Arriving IDR satisfies recovery, returns DR_OK, and is the first frame fed into generation 1.
+    TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 5, FRAME_TYPE_IDR, "POST_HDR_IDR5"));
     wait_for_fed_count(&dec, 2);
     TEST_ASSERT_EQUAL_INT(1, dec.fed_generations[1]);
-    TEST_ASSERT_EQUAL_MEMORY("POST_HDR_1", dec.last_fed_bytes[1], 10);
+    TEST_ASSERT_EQUAL_MEMORY("POST_HDR_IDR5", dec.last_fed_bytes[1], 13);
 
-    // Next submit returns DR_OK and feeds into generation 1.
-    TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 4, FRAME_TYPE_IDR, "POST_HDR_2"));
+    // Subsequent P-frame returns DR_OK and feeds into generation 1.
+    TEST_ASSERT_EQUAL_INT(DR_OK, submit_simple_frame(q, 6, FRAME_TYPE_PFRAME, "POST_HDR_P6"));
     wait_for_fed_count(&dec, 3);
     TEST_ASSERT_EQUAL_INT(1, dec.fed_generations[2]);
-    TEST_ASSERT_EQUAL_MEMORY("POST_HDR_2", dec.last_fed_bytes[2], 10);
+    TEST_ASSERT_EQUAL_MEMORY("POST_HDR_P6", dec.last_fed_bytes[2], 11);
 
     video_submit_queue_destroy(q);
     mock_decoder_deinit(&dec);
@@ -626,6 +721,7 @@ int main(void) {
     RUN_TEST(test_fragment_reassembly_and_buffer_grow);
     RUN_TEST(test_bounded_drop_and_idr_overwrite_under_stall);
     RUN_TEST(test_not_ready_discards_stale_and_requests_single_idr_on_resume);
+    RUN_TEST(test_not_ready_satisfied_by_immediate_idr);
     RUN_TEST(test_flush_discards_pending_and_requests_idr_on_resume);
     RUN_TEST(test_request_keyframe_and_fatal_error);
     RUN_TEST(test_clean_teardown_while_busy);
