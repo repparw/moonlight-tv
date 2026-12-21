@@ -90,6 +90,7 @@ else ()
 endif ()
 option(FEATURE_GAMEPAD_TOUCHPAD_GRAB "Take exclusive access of controller touchpad devices"
         ${GAMEPAD_TOUCHPAD_GRAB_DEFAULT})
+option(FEATURE_VIDEO_SUBMIT_QUEUE "Use bounded async handoff queue for video submission" OFF)
 set(FEATURE_INPUT_LIBCEC ON)
 set(FEATURE_EMBEDDED_SHELL OFF)
 set(FEATURE_WINDOW_FULLSCREEN_DESKTOP ON)
