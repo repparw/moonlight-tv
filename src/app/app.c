@@ -137,6 +137,31 @@ void app_deinit(app_t *app) {
 
 void app_run_loop(app_t *app) {
     app_process_events(app);
+    if (!app->running) {
+        return;
+    }
+    if (app->session != NULL && session_accepting_input(app->session) && !app_ui_is_interactive(&app->ui)) {
+        uint32_t now = SDL_GetTicks();
+        if (app->ui_needs_update || SDL_TICKS_PASSED(now, app->next_ui_tick)) {
+            app->ui_needs_update = false;
+            uint32_t delay = lv_task_handler();
+            if (delay > LV_DISP_DEF_REFR_PERIOD) {
+                delay = LV_DISP_DEF_REFR_PERIOD;
+            }
+            app->next_ui_tick = SDL_GetTicks() + delay;
+            return;
+        }
+        uint32_t timeout = app->next_ui_tick - now;
+        if (timeout > LV_DISP_DEF_REFR_PERIOD) {
+            timeout = LV_DISP_DEF_REFR_PERIOD;
+        }
+        if (timeout > 0) {
+            SDL_WaitEventTimeout(NULL, (int) timeout);
+        }
+        return;
+    }
+    app->ui_needs_update = false;
+    app->next_ui_tick = 0;
     lv_task_handler();
     SDL_Delay(1);
 }
@@ -153,6 +178,7 @@ static int app_event_filter(void *userdata, SDL_Event *event) {
         }
         case SDL_APP_DIDENTERFOREGROUND: {
             lv_obj_invalidate(lv_scr_act());
+            app->ui_needs_update = true;
             break;
         }
         case SDL_WINDOWEVENT: {
@@ -174,6 +200,7 @@ static int app_event_filter(void *userdata, SDL_Event *event) {
                     lv_app_display_resize(lv_disp_get_default(), event->window.data1, event->window.data2);
                     ui_display_size(&app->ui, (int) event->window.data1, (int) event->window.data2);
                     bus_pushevent(USER_SIZE_CHANGED, NULL, NULL);
+                    app->ui_needs_update = true;
                     break;
                 case SDL_WINDOWEVENT_HIDDEN:
                     commons_log_debug("SDL", "Window event SDL_WINDOWEVENT_HIDDEN");
@@ -184,6 +211,7 @@ static int app_event_filter(void *userdata, SDL_Event *event) {
                     break;
                 case SDL_WINDOWEVENT_EXPOSED: {
                     lv_obj_invalidate(lv_scr_act());
+                    app->ui_needs_update = true;
                     break;
                 }
                 case SDL_WINDOWEVENT_CLOSE: {
@@ -216,6 +244,7 @@ static int app_event_filter(void *userdata, SDL_Event *event) {
                     }
                 }
             }
+            app->ui_needs_update = true;
             break;
         }
         case SDL_QUIT: {
@@ -254,9 +283,18 @@ static int app_event_filter(void *userdata, SDL_Event *event) {
                     session_screen_keyboard_closed(app->session);
                 }
             }
-            if (!app_ui_is_opened(&app->ui) && app->session != NULL) {
-                session_handle_input_event(app->session, event);
-                return 0;
+            if (!app_ui_is_interactive(&app->ui) && app->session != NULL) {
+                if (session_handle_input_event(app->session, event)) {
+                    if (app_ui_is_opened(&app->ui)) {
+                        if (event->type == SDL_KEYDOWN || event->type == SDL_KEYUP) {
+                            app_ui_input_handle_key_cursor(&app->ui.input, &event->key);
+                        } else if (event->type == SDL_MOUSEBUTTONDOWN || event->type == SDL_MOUSEBUTTONUP) {
+                            ui_set_input_mode(&app->ui.input, UI_INPUT_MODE_MOUSE);
+                        }
+                    }
+                    return 0;
+                }
+                app->ui_needs_update = true;
             }
             return 1;
         }
@@ -271,6 +309,7 @@ static int app_event_filter(void *userdata, SDL_Event *event) {
         }
         default:
             if (event->type == USER_REMOTEBUTTONEVENT) {
+                app->ui_needs_update = true;
                 return 1;
             }
             return 0;
