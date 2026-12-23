@@ -298,6 +298,21 @@ void test_overlay_shortcut_open_navigate_and_close(void) {
     TEST_ASSERT_FALSE(streaming_overlay_shown());
     TEST_ASSERT_FALSE(app_ui_is_interactive(&app.ui));
     TEST_ASSERT_TRUE(session_accepting_input(app.session));
+    /* Consumed KEYUP must release LVGL keypad state so reopening does not see a stuck ESC press */
+    TEST_ASSERT_EQUAL_INT(LV_INDEV_STATE_RELEASED, app.ui.input.key.drv.state);
+
+    /* Reopen overlay and verify it stays open and responsive */
+    push_key_event(SDL_KEYDOWN, SDLK_s, combo_mod);
+    push_key_event(SDL_KEYUP, SDLK_s, combo_mod);
+    waitFor(50);
+    TEST_ASSERT_TRUE(streaming_overlay_shown());
+    TEST_ASSERT_TRUE(app_ui_is_interactive(&app.ui));
+    TEST_ASSERT_EQUAL_INT(LV_INDEV_STATE_RELEASED, app.ui.input.key.drv.state);
+
+    fakeKeyPress(SDLK_ESCAPE);
+    waitFor(30);
+    TEST_ASSERT_FALSE(streaming_overlay_shown());
+    TEST_ASSERT_EQUAL_INT(LV_INDEV_STATE_RELEASED, app.ui.input.key.drv.state);
 
     close_stream();
 }
@@ -326,6 +341,17 @@ void test_modal_quit_confirm_blocks_stream_and_closes(void) {
     TEST_ASSERT_TRUE(_lv_ll_is_empty(&app.ui.input.modal_groups));
     TEST_ASSERT_FALSE(app_ui_is_interactive(&app.ui));
     TEST_ASSERT_TRUE(session_accepting_input(app.session));
+    TEST_ASSERT_EQUAL_INT(LV_INDEV_STATE_RELEASED, app.ui.input.key.drv.state);
+
+    /* Reopen modal and verify it stays open without a stuck cancel */
+    app_quit_confirm();
+    waitFor(30);
+    TEST_ASSERT_FALSE(_lv_ll_is_empty(&app.ui.input.modal_groups));
+    TEST_ASSERT_TRUE(app_ui_is_interactive(&app.ui));
+    fakeKeyPress(SDLK_ESCAPE);
+    waitFor(50);
+    TEST_ASSERT_TRUE(_lv_ll_is_empty(&app.ui.input.modal_groups));
+    TEST_ASSERT_EQUAL_INT(LV_INDEV_STATE_RELEASED, app.ui.input.key.drv.state);
 
     close_stream();
 }
@@ -404,6 +430,24 @@ void test_webos_arrow_key_cursor_hiding_both_paths(void) {
     close_stream();
 }
 
+void test_idle_loop_throttles_to_refresh_period(void) {
+    open_stream(true);
+    TEST_ASSERT_FALSE(app_ui_is_interactive(&app.ui));
+    TEST_ASSERT_TRUE(session_accepting_input(app.session));
+
+    /* Run idle loop for ~120ms; iterations should be throttled near LV_DISP_DEF_REFR_PERIOD (17ms),
+     * not spinning at 1ms LV_INDEV_DEF_READ_PERIOD. */
+    uint32_t start = SDL_GetTicks();
+    int loops = 0;
+    while (app.running && (SDL_GetTicks() - start) < 120) {
+        app_run_loop(&app);
+        loops++;
+    }
+    TEST_ASSERT_LESS_THAN_INT(25, loops);
+
+    close_stream();
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_idle_composited_stream_consumes_input_without_lv_task_handler);
@@ -414,5 +458,6 @@ int main(void) {
     RUN_TEST(test_modal_quit_confirm_blocks_stream_and_closes);
     RUN_TEST(test_text_input_state_update_on_mouse_motion);
     RUN_TEST(test_webos_arrow_key_cursor_hiding_both_paths);
+    RUN_TEST(test_idle_loop_throttles_to_refresh_period);
     return UNITY_END();
 }

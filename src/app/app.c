@@ -2,6 +2,7 @@
 #include <SDL.h>
 #include <assert.h>
 #include "lvgl/lv_sdl_drv_input.h"
+#include "lvgl/input/lv_drv_sdl_key.h"
 #include "lvgl/lv_disp_drv_app.h"
 #include "lvgl/util/lv_app_utils.h"
 
@@ -144,12 +145,13 @@ void app_run_loop(app_t *app) {
         uint32_t now = SDL_GetTicks();
         if (app->ui_needs_update || SDL_TICKS_PASSED(now, app->next_ui_tick)) {
             app->ui_needs_update = false;
-            uint32_t delay = lv_task_handler();
-            if (delay > LV_DISP_DEF_REFR_PERIOD) {
-                delay = LV_DISP_DEF_REFR_PERIOD;
+            lv_task_handler();
+            if (!app->running || app->ui_needs_update || app->session == NULL ||
+                !session_accepting_input(app->session) || app_ui_is_interactive(&app->ui)) {
+                return;
             }
-            app->next_ui_tick = SDL_GetTicks() + delay;
-            return;
+            now = SDL_GetTicks();
+            app->next_ui_tick = now + LV_DISP_DEF_REFR_PERIOD;
         }
         uint32_t timeout = app->next_ui_tick - now;
         if (timeout > LV_DISP_DEF_REFR_PERIOD) {
@@ -288,8 +290,17 @@ static int app_event_filter(void *userdata, SDL_Event *event) {
                     if (app_ui_is_opened(&app->ui)) {
                         if (event->type == SDL_KEYDOWN || event->type == SDL_KEYUP) {
                             app_ui_input_handle_key_cursor(&app->ui.input, &event->key);
+                            if (app->ui.input.key.indev != NULL) {
+                                lv_sdl_key_input_release_key(app->ui.input.key.indev);
+                            }
                         } else if (event->type == SDL_MOUSEBUTTONDOWN || event->type == SDL_MOUSEBUTTONUP) {
                             ui_set_input_mode(&app->ui.input, UI_INPUT_MODE_MOUSE);
+                        } else if ((event->type >= SDL_CONTROLLERAXISMOTION &&
+                                    event->type <= SDL_CONTROLLERBUTTONUP) ||
+                                   event->type == SDL_TEXTINPUT) {
+                            if (app->ui.input.key.indev != NULL) {
+                                lv_sdl_key_input_release_key(app->ui.input.key.indev);
+                            }
                         }
                     }
                     return 0;
