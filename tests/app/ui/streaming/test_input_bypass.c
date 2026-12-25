@@ -356,6 +356,65 @@ void test_modal_quit_confirm_blocks_stream_and_closes(void) {
     close_stream();
 }
 
+void test_modal_pointer_release_after_escape_syncs_lvgl_pointer(void) {
+    open_stream(true);
+
+    app_quit_confirm();
+    waitFor(30);
+
+    TEST_ASSERT_FALSE(_lv_ll_is_empty(&app.ui.input.modal_groups));
+    TEST_ASSERT_TRUE(app_ui_is_interactive(&app.ui));
+    TEST_ASSERT_FALSE(session_accepting_input(app.session));
+
+    /* Press left mouse button at (5, 5) while modal is open so LVGL latches PRESSED */
+    SDL_Event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = SDL_MOUSEBUTTONDOWN;
+    ev.button.timestamp = SDL_GetTicks();
+    ev.button.button = SDL_BUTTON_LEFT;
+    ev.button.state = SDL_PRESSED;
+    ev.button.x = 5;
+    ev.button.y = 5;
+    SDL_PushEvent(&ev);
+    waitFor(20);
+
+    lv_indev_data_t data;
+    memset(&data, 0, sizeof(data));
+    app.ui.input.pointer.drv.read_cb(&app.ui.input.pointer.drv, &data);
+    TEST_ASSERT_FALSE(data.continue_reading);
+    TEST_ASSERT_EQUAL_INT(LV_INDEV_STATE_PRESSED, data.state);
+
+    /* Close the modal with Escape while left mouse button is still held */
+    fakeKeyPress(SDLK_ESCAPE);
+    waitFor(50);
+
+    TEST_ASSERT_TRUE(_lv_ll_is_empty(&app.ui.input.modal_groups));
+    TEST_ASSERT_FALSE(app_ui_is_interactive(&app.ui));
+    TEST_ASSERT_TRUE(session_accepting_input(app.session));
+
+    /* Release the mouse after streaming input resumes; bypass must consume it without queuing */
+    memset(&ev, 0, sizeof(ev));
+    ev.type = SDL_MOUSEBUTTONUP;
+    ev.button.timestamp = SDL_GetTicks();
+    ev.button.button = SDL_BUTTON_LEFT;
+    ev.button.state = SDL_RELEASED;
+    ev.button.x = 5;
+    ev.button.y = 5;
+    SDL_PushEvent(&ev);
+    app_process_events(&app);
+    TEST_ASSERT_EQUAL_INT(0, count_queued_events(SDL_MOUSEMOTION, SDL_MOUSEBUTTONUP));
+
+    /* After 50 ms, the next empty pointer read and LVGL indev state must report RELEASED */
+    waitFor(50);
+    memset(&data, 0, sizeof(data));
+    app.ui.input.pointer.drv.read_cb(&app.ui.input.pointer.drv, &data);
+    TEST_ASSERT_FALSE(data.continue_reading);
+    TEST_ASSERT_EQUAL_INT(LV_INDEV_STATE_RELEASED, data.state);
+    TEST_ASSERT_EQUAL_INT(LV_INDEV_STATE_RELEASED, app.ui.input.pointer.indev->proc.state);
+
+    close_stream();
+}
+
 void test_text_input_state_update_on_mouse_motion(void) {
     open_stream(true);
 
@@ -456,6 +515,7 @@ int main(void) {
     RUN_TEST(test_declined_events_after_user_stream_close_deliver_cancel);
     RUN_TEST(test_overlay_shortcut_open_navigate_and_close);
     RUN_TEST(test_modal_quit_confirm_blocks_stream_and_closes);
+    RUN_TEST(test_modal_pointer_release_after_escape_syncs_lvgl_pointer);
     RUN_TEST(test_text_input_state_update_on_mouse_motion);
     RUN_TEST(test_webos_arrow_key_cursor_hiding_both_paths);
     RUN_TEST(test_idle_loop_throttles_to_refresh_period);

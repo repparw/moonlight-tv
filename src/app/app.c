@@ -293,7 +293,10 @@ static int app_event_filter(void *userdata, SDL_Event *event) {
                             if (app->ui.input.key.indev != NULL) {
                                 lv_sdl_key_input_release_key(app->ui.input.key.indev);
                             }
+                        } else if (event->type == SDL_MOUSEMOTION) {
+                            lv_sdl_pointer_input_sync_event(event);
                         } else if (event->type == SDL_MOUSEBUTTONDOWN || event->type == SDL_MOUSEBUTTONUP) {
+                            lv_sdl_pointer_input_sync_event(event);
                             ui_set_input_mode(&app->ui.input, UI_INPUT_MODE_MOUSE);
                         } else if ((event->type >= SDL_CONTROLLERAXISMOTION &&
                                     event->type <= SDL_CONTROLLERBUTTONUP) ||
