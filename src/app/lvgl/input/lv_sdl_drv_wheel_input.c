@@ -21,13 +21,9 @@ static void sdl_input_read(lv_indev_drv_t *drv, lv_indev_data_t *data) {
     app_ui_input_t *input = drv->user_data;
     SDL_Event e;
     data->state = LV_INDEV_STATE_RELEASED;
-    data->enc_diff = 0;
-    if (SDL_PeepEvents(&e, 1, SDL_GETEVENT, SDL_MOUSEWHEEL, SDL_MOUSEWHEEL) > 0) {
-        if (input->ui->app->session != NULL) {
-            session_handle_input_event(input->ui->app->session, &e);
-        }
-        data->continue_reading = true;
-    } else {
-        data->continue_reading = false;
+    if (SDL_PeepEvents(&e, 1, SDL_GETEVENT, SDL_MOUSEWHEEL, SDL_MOUSEWHEEL) && input->ui->app->session != NULL) {
+        session_handle_input_event(input->ui->app->session, &e);
     }
+    data->enc_diff = 0;
+    data->continue_reading = false;
 }

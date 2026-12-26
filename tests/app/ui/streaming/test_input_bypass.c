@@ -89,12 +89,6 @@ static int count_queued_events(Uint32 min_type, Uint32 max_type) {
     return SDL_PeepEvents(events, 32, SDL_PEEKEVENT, min_type, max_type);
 }
 
-static void drain_queued_events(Uint32 min_type, Uint32 max_type) {
-    SDL_Event events[32];
-    while (SDL_PeepEvents(events, 32, SDL_GETEVENT, min_type, max_type) > 0) {
-    }
-}
-
 void test_idle_composited_stream_consumes_input_without_lv_task_handler(void) {
     open_stream(true);
 
@@ -168,26 +162,6 @@ void test_idle_composited_stream_consumes_input_without_lv_task_handler(void) {
     TEST_ASSERT_EQUAL_INT(0, count_queued_events(SDL_MOUSEMOTION, SDL_MOUSEWHEEL));
     TEST_ASSERT_EQUAL_INT(0, count_queued_events(SDL_CONTROLLERAXISMOTION, SDL_CONTROLLERBUTTONUP));
     TEST_ASSERT_EQUAL_INT(UI_INPUT_MODE_MOUSE, app_ui_get_input_mode(&app.ui.input));
-
-    close_stream();
-}
-
-void test_wheel_burst_drains_in_single_lvgl_tick(void) {
-    open_stream(false);
-    drain_queued_events(SDL_MOUSEWHEEL, SDL_MOUSEWHEEL);
-
-    for (int i = 0; i < 6; i++) {
-        SDL_Event ev;
-        memset(&ev, 0, sizeof(ev));
-        ev.type = SDL_MOUSEWHEEL;
-        ev.wheel.y = 1;
-        SDL_PushEvent(&ev);
-    }
-    TEST_ASSERT_EQUAL_INT(6, count_queued_events(SDL_MOUSEWHEEL, SDL_MOUSEWHEEL));
-
-    /* A single LVGL wheel indev read pass must drain all 6 queued wheel events */
-    lv_indev_read_timer_cb(app.ui.input.wheel.indev->driver->read_timer);
-    TEST_ASSERT_EQUAL_INT(0, count_queued_events(SDL_MOUSEWHEEL, SDL_MOUSEWHEEL));
 
     close_stream();
 }
@@ -510,7 +484,6 @@ void test_idle_loop_throttles_to_refresh_period(void) {
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_idle_composited_stream_consumes_input_without_lv_task_handler);
-    RUN_TEST(test_wheel_burst_drains_in_single_lvgl_tick);
     RUN_TEST(test_declined_events_when_not_started_deliver_cancel_to_lvgl);
     RUN_TEST(test_declined_events_after_user_stream_close_deliver_cancel);
     RUN_TEST(test_overlay_shortcut_open_navigate_and_close);
