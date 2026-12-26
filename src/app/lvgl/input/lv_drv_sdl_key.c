@@ -15,8 +15,6 @@
 
 static bool read_webos_key(app_ui_input_t *input, const SDL_KeyboardEvent *event, lv_drv_sdl_key_t *state);
 
-static void webos_key_input_mode(app_ui_input_t *input, const SDL_KeyboardEvent *event);
-
 #endif
 
 static bool read_event(const SDL_Event *event, lv_drv_sdl_key_t *state);
@@ -82,9 +80,7 @@ static void sdl_input_read(lv_indev_drv_t *drv, lv_indev_data_t *data) {
             data->continue_reading = true;
         }
     } else if (SDL_PeepEvents(&e, 1, SDL_GETEVENT, SDL_KEYDOWN, SDL_KEYUP) > 0) {
-#if TARGET_WEBOS
-        webos_key_input_mode(input, &e.key);
-#endif
+        app_ui_input_handle_key_cursor(input, &e.key);
         if (app->session != NULL && session_handle_input_event(app->session, &e)) {
             state->state = LV_INDEV_STATE_RELEASED;
         } else {
@@ -262,22 +258,6 @@ static bool read_webos_key(app_ui_input_t *input, const SDL_KeyboardEvent *event
         }
         default:
             return false;
-    }
-}
-
-static void webos_key_input_mode(app_ui_input_t *input, const SDL_KeyboardEvent *event) {
-    switch (event->keysym.sym) {
-        case SDLK_UP:
-        case SDLK_DOWN:
-        case SDLK_LEFT:
-        case SDLK_RIGHT: {
-            if (!SDL_IsScreenKeyboardShown(input->ui->window)) {
-                SDL_webOSCursorVisibility(SDL_FALSE);
-            }
-            break;
-        }
-        default:
-            break;
     }
 }
 

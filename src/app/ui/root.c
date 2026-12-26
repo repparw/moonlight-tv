@@ -134,6 +134,14 @@ bool app_ui_is_opened(const app_ui_t *ui) {
     return ui->disp != NULL;
 }
 
+bool app_ui_is_interactive(const app_ui_t *ui) {
+    if (!app_ui_is_opened(ui)) {
+        return false;
+    }
+    return streaming_overlay_shown() || !_lv_ll_is_empty((lv_ll_t *) &ui->input.modal_groups) ||
+           ui->input.text_input_active;
+}
+
 bool ui_has_stream_renderer() {
 //    return ui_stream_render != NULL && ui_stream_render->renderDraw;
     return false;
@@ -216,7 +224,10 @@ bool ui_dispatch_userevent(app_t *app, int which, void *data1, void *data2) {
 }
 
 bool ui_should_block_input() {
-    return streaming_overlay_shown();
+    if (streaming_overlay_shown()) {
+        return true;
+    }
+    return global != NULL && app_ui_is_opened(&global->ui) && !_lv_ll_is_empty(&global->ui.input.modal_groups);
 }
 
 void ui_display_size(app_ui_t *ui, int width, int height) {

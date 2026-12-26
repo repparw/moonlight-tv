@@ -55,6 +55,8 @@ void app_ui_close(app_ui_t *ui);
 
 bool app_ui_is_opened(const app_ui_t *ui);
 
+bool app_ui_is_interactive(const app_ui_t *ui);
+
 bool ui_has_stream_renderer();
 
 bool ui_render_background();

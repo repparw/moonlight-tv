@@ -8,6 +8,9 @@ static void app_input_populate_group(app_ui_input_t *input);
 
 static void app_input_apply_text_input_mode(app_ui_input_t *input);
 
+static app_ui_input_cursor_hide_cb_t cursor_hide_cb = NULL;
+static void *cursor_hide_cb_userdata = NULL;
+
 static const lv_point_t button_points_empty[5] = {
     {.x= 0, .y = 0},
     {.x= 0, .y = 0},
@@ -115,6 +118,36 @@ bool app_text_input_state_update(app_ui_input_t *input) {
         return true;
     }
     return false;
+}
+
+void app_ui_input_set_cursor_hide_cb(app_ui_input_cursor_hide_cb_t cb, void *userdata) {
+    cursor_hide_cb = cb;
+    cursor_hide_cb_userdata = userdata;
+}
+
+void app_ui_input_handle_key_cursor(app_ui_input_t *input, const SDL_KeyboardEvent *event) {
+    if (input == NULL || input->ui == NULL || event == NULL) {
+        return;
+    }
+    switch (event->keysym.sym) {
+        case SDLK_UP:
+        case SDLK_DOWN:
+        case SDLK_LEFT:
+        case SDLK_RIGHT: {
+            if (input->ui->window == NULL || SDL_IsScreenKeyboardShown(input->ui->window)) {
+                return;
+            }
+            if (cursor_hide_cb != NULL) {
+                cursor_hide_cb(input, cursor_hide_cb_userdata);
+            }
+#if TARGET_WEBOS
+            SDL_webOSCursorVisibility(SDL_FALSE);
+#endif
+            break;
+        }
+        default:
+            break;
+    }
 }
 
 static void app_input_populate_group(app_ui_input_t *input) {

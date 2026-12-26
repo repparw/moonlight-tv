@@ -7,6 +7,7 @@
 typedef struct app_ui_t app_ui_t;
 typedef struct app_ui_input_t app_ui_input_t;
 typedef enum app_ui_input_mode_t app_ui_input_mode_t;
+typedef void (*app_ui_input_cursor_hide_cb_t)(app_ui_input_t *input, void *userdata);
 
 typedef struct app_ui_input_lv_pair_t {
     lv_indev_drv_t drv;
@@ -63,3 +64,7 @@ void app_stop_text_input(app_ui_input_t *input);
  * @return true if state was updated
  */
 bool app_text_input_state_update(app_ui_input_t *input);
+
+void app_ui_input_handle_key_cursor(app_ui_input_t *input, const SDL_KeyboardEvent *event);
+
+void app_ui_input_set_cursor_hide_cb(app_ui_input_cursor_hide_cb_t cb, void *userdata);
